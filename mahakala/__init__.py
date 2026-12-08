@@ -33,7 +33,6 @@ from mahakala.transfer import (
     synchrotron_coefficients,
 )
 
-jax.config.update('jax_enable_x64', True)
 print('jax is using the', jax.default_backend(), 'backend')
 
 __all__ = [

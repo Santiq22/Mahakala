@@ -14,6 +14,18 @@ tensor in asymptotically Cartesian coordinates ordered `(t, x, y, z)`. The
 coordinate basis and affine step must use the same geometric length unit.
 Mahakala's camera and geodesic state use the `(-+++)` signature.
 
+JAX's default 32-bit precision is retained. Applications that need 64-bit
+computation must set `jax_enable_x64` before creating arrays or compiling
+functions; the raytracer project exposes this process-wide choice through
+`jax.enable_x64` in its YAML configuration.
+
+```python
+from raytracer.config import configure_jax, load_config
+
+config = load_config("configs/default.yaml")
+configure_jax(config.jax)
+```
+
 ```python
 import jax.numpy as jnp
 import mahakala as ma
