@@ -19,16 +19,18 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 """
 
-import numpy as np
+from functools import partial
 
+import numpy as np
+from jax import jacfwd, jit, lax, vmap
 from jax import numpy as jnp
-from jax import jit, jacfwd, vmap, lax
 from jax.numpy.linalg import inv
 
 
 def initialize_geodesics_at_camera(bhspin, inclination, distance, fov_lower,
                                    fov_upper, pixels_per_side,
-                                   camera_type='grid'):
+                                   camera_type='grid', *, metric_fn=None,
+                                   metric_params=None):
     """
     Compute initial positions and wavevectors for photons in the image plane
     based on input parameters.
@@ -52,7 +54,16 @@ def initialize_geodesics_at_camera(bhspin, inclination, distance, fov_lower,
     s0_x, s0_v = get_initial_grid(inclination, distance, fov_lower, fov_upper,
                                   pixels_per_side, camera_type)
 
-    return initial_condition(s0_x, s0_v, bhspin)
+    if metric_fn is None:
+        metric_fn = metric
+
+    return initial_condition(
+        s0_x,
+        s0_v,
+        bhspin,
+        metric_fn=metric_fn,
+        metric_params=metric_params,
+    )
 
 
 def _quadratic(A, b, C):
@@ -66,13 +77,14 @@ def _quadratic(A, b, C):
     return jnp.minimum(x1, x2), jnp.maximum(x1, x2)
 
 
-def _Nullify(metric, bhspin, p=1):
+def _Nullify(metric_fn, bhspin, p=1, metric_params=None):
     assert p > 0
+    params = bhspin if metric_params is None else metric_params
 
-    @jit
-    def nullify(x, v):
+    @partial(jit, static_argnums=(2, 4))
+    def nullify(x, v, metric_function, metric_parameters, p):
 
-        g = metric(x, bhspin)
+        g = metric_function(x, metric_parameters)
         A = v[:p] @ g[:p, :p] @ v[:p]
         b = v[p:] @ g[p:, :p] @ v[:p]
         C = v[p:] @ g[p:, p:] @ v[p:]
@@ -82,7 +94,10 @@ def _Nullify(metric, bhspin, p=1):
 
         return jnp.concatenate([v[:p], v[p:] / S])
 
-    return nullify
+    def apply_nullify(x, v):
+        return nullify(x, v, metric_fn, params, p)
+
+    return apply_nullify
 
 
 @jit
@@ -216,13 +231,16 @@ def _perpendicular(a):
     return b
 
 
-def initial_condition(s0_x, s0_v, bhspin):
+def initial_condition(s0_x, s0_v, bhspin, *, metric_fn=None, metric_params=None):
     """
     Make initial wavevectors null given positions and orientations of photons.
     - s0_x: photon position in cartesian KS coordinates
     - s0_v: photon wavevectors in cartesian KS coordinates (need not be null)
     """
-    make_null = _Nullify(metric, bhspin)
+    if metric_fn is None:
+        metric_fn = metric
+
+    make_null = _Nullify(metric_fn, bhspin, metric_params=metric_params)
 
     def concatenate_func(x_col, v_col):
         return jnp.concatenate([x_col, make_null(x_col, v_col)])
@@ -230,7 +248,9 @@ def initial_condition(s0_x, s0_v, bhspin):
     return vmap(concatenate_func, in_axes=(1, 1))(s0_x, s0_v)
 
 
-def geodesic_integrator(N, s0, div, tol, bhspin):
+def geodesic_integrator(N, s0, div, tol, bhspin, *, metric_fn=None,
+                        metric_params=None, step_size=None, inner_radius=None,
+                        escape_radius=None):
     """
     Geodesic integrator using RK4 method and adapative step size as
     described in arxiv:2304.03804.
@@ -240,8 +260,56 @@ def geodesic_integrator(N, s0, div, tol, bhspin):
     - tol: tolerance for the timestep
     - bhspin: black hole spin parameter
 
-    TODO: consider making various arguments optional kwarg
+    Optional generic-metric arguments:
+    - metric_fn: callable (position, parameters) -> covariant metric tensor.
+      The position is Cartesian Kerr-Schild/asymptotically Cartesian and uses
+      the coordinate order (t, x, y, z).
+    - metric_params: dynamic JAX parameters passed to metric_fn. When omitted,
+      bhspin is passed to metric_fn for backwards compatibility.
+    - step_size: positive fixed affine step for generic metrics.
+    - inner_radius: optional positive radius at which a generic ray terminates.
+      This should be outside any coordinate singularity or event horizon.
+    - escape_radius: optional radius at which an already-entered ray terminates.
+
+    The original adaptive Kerr integration path is used unchanged when no
+    generic-metric options are supplied.
     """
+    if metric_fn is None:
+        metric_fn = metric
+
+    if (metric_fn is not metric or metric_params is not None or
+            step_size is not None or inner_radius is not None or
+            escape_radius is not None):
+        if not isinstance(N, (int, np.integer)) or N <= 0:
+            raise ValueError("N must be a positive integer for generic metrics.")
+        if step_size is None or not np.isfinite(step_size) or step_size <= 0:
+            raise ValueError("Generic metrics require a finite, positive step_size.")
+        if not np.isfinite(div) or div <= 0:
+            raise ValueError("div must be finite and positive for generic metrics.")
+        if not np.isfinite(tol) or tol <= 0:
+            raise ValueError("tol must be finite and positive for generic metrics.")
+        if inner_radius is not None and (
+                not np.isfinite(inner_radius) or inner_radius < 0):
+            raise ValueError("inner_radius must be finite and non-negative.")
+        if escape_radius is not None and (
+                not np.isfinite(escape_radius) or escape_radius <= 0):
+            raise ValueError("escape_radius must be finite and positive.")
+        if inner_radius is not None and escape_radius is not None and (
+                inner_radius >= escape_radius):
+            raise ValueError("inner_radius must be smaller than escape_radius.")
+
+        return _integrate_generic_metric(
+            N,
+            s0,
+            div,
+            tol,
+            bhspin,
+            metric_fn,
+            metric_params,
+            step_size,
+            inner_radius,
+            escape_radius,
+        )
 
     def geodesic_step(s0, _):
 
@@ -281,6 +349,79 @@ def geodesic_integrator(N, s0, div, tol, bhspin):
     return states1[:first_zero_idx], final_dt[:first_zero_idx]
 
 
+def _cartesian_radius(position):
+    spatial_position = position[..., 1:]
+    regularizer = jnp.finfo(position.dtype).tiny
+    return jnp.sqrt(jnp.sum(spatial_position * spatial_position, axis=-1) + regularizer)
+
+
+def _integrate_generic_metric(N, s0, div, tol, bhspin, metric_fn, metric_params,
+                              step_size, inner_radius, escape_radius):
+    params = bhspin if metric_params is None else metric_params
+    initial_active = jnp.ones(s0.shape[0], dtype=bool)
+    initial_entered = jnp.zeros(s0.shape[0], dtype=bool)
+    safety_factor = max(float(div), 1.0)
+
+    def geodesic_step(carry, _):
+        state, active, entered = carry
+        positions = state[:, :4]
+        velocities = state[:, 4:]
+        radius = _cartesian_radius(positions)
+
+        if escape_radius is not None:
+            entered = entered | (radius <= escape_radius)
+            active = active & ~(entered & (radius > escape_radius))
+        if inner_radius is not None:
+            active = active & (radius > inner_radius)
+
+        step = jnp.full(radius.shape, step_size, dtype=state.dtype)
+        if inner_radius is not None:
+            radial_rate = jnp.sum(
+                positions[:, 1:] * velocities[:, 1:], axis=1
+            ) / radius
+            boundary_step = jnp.maximum(radius - inner_radius, 0.0)
+            boundary_step /= safety_factor * jnp.maximum(jnp.abs(radial_rate), 1e-30)
+            active = active & (boundary_step > tol)
+            step = jnp.minimum(step, boundary_step)
+
+        step_active = active
+        dt = jnp.where(active, -step, 0.0)
+        next_state = RK4_gen(
+            state,
+            dt,
+            bhspin,
+            metric_fn=metric_fn,
+            metric_params=params,
+        )
+        next_radius = _cartesian_radius(next_state[:, :4])
+
+        if inner_radius is not None:
+            crossed_boundary = next_radius <= inner_radius
+            next_state = jnp.where(crossed_boundary[:, None], state, next_state)
+            dt = jnp.where(crossed_boundary, 0.0, dt)
+            active = active & ~crossed_boundary
+
+        if escape_radius is not None:
+            entered = entered | (next_radius <= escape_radius)
+            escaped = entered & (next_radius > escape_radius)
+            active = active & ~escaped
+
+        return (next_state, active, entered), (state, dt, step_active)
+
+    _, (states, final_dt, active_steps) = lax.scan(
+        geodesic_step,
+        (s0, initial_active, initial_entered),
+        jnp.arange(N),
+    )
+
+    active_indices = np.flatnonzero(np.asarray(jnp.any(active_steps, axis=1)))
+    if active_indices.size == 0:
+        return states[:0], final_dt[:0]
+
+    final_length = int(active_indices[-1]) + 1
+    return states[:final_length], final_dt[:final_length]
+
+
 def radius_cal(x, bhspin):
     """
     Compute spherical KS radius given a point in cartesian KS coordinates.
@@ -291,8 +432,8 @@ def radius_cal(x, bhspin):
     return jnp.sqrt((R**2 - bhspin**2 + jnp.sqrt((R**2 - bhspin**2)**2 + 4 * bhspin**2 * x[..., 3]**2)) / 2)
 
 
-@jit
-def rhs(state1, bhspin):
+@partial(jit, static_argnames=("metric_fn",))
+def rhs(state1, bhspin, metric_fn=metric, metric_params=None):
     """
     Compute the right-hand side of the geodesic equation.
     - state1: 8-vector state of the geodesic (position + momentum)
@@ -301,21 +442,24 @@ def rhs(state1, bhspin):
     x = state1[:4]
     v = state1[4:]
 
-    ig = imetric(x, bhspin)
-    jg = jit(jacfwd(metric))(x, bhspin)
+    params = bhspin if metric_params is None else metric_params
+    ig = inv(metric_fn(x, params))
+    jg = jacfwd(metric_fn, argnums=0)(x, params)
 
     a = ig @ (- (jg @ v) @ v + 0.5 * v @ (v @ jg))
 
     return jnp.concatenate([v, a])
 
 
-@jit
-def _vectorized_rhs(s0, bhspin):
-    return vmap(rhs, in_axes=(0, None))(s0, bhspin)
+@partial(jit, static_argnames=("metric_fn",))
+def _vectorized_rhs(s0, bhspin, metric_fn=metric, metric_params=None):
+    return vmap(rhs, in_axes=(0, None, None, None))(
+        s0, bhspin, metric_fn, metric_params
+    )
 
 
-@jit
-def RK4_gen(state1, dt, bhspin):
+@partial(jit, static_argnames=("metric_fn",))
+def RK4_gen(state1, dt, bhspin, metric_fn=metric, metric_params=None):
     """
     Basic RK4 integrator for geodesics.
     - state1: initial state of the geodesic
@@ -323,28 +467,29 @@ def RK4_gen(state1, dt, bhspin):
     - bhspin: black hole spin parameter
     """
     val = len(state1)
-    ans1 = _vectorized_rhs(state1, bhspin)
+    ans1 = _vectorized_rhs(state1, bhspin, metric_fn, metric_params)
 
     k1 = jnp.multiply(dt.reshape(val, 1), ans1)
-    ans1 = _vectorized_rhs(state1 + 0.5 * k1, bhspin)
+    ans1 = _vectorized_rhs(state1 + 0.5 * k1, bhspin, metric_fn, metric_params)
     k2 = jnp.multiply(dt.reshape(val, 1), ans1)
-    ans1 = _vectorized_rhs(state1 + 0.5 * k2, bhspin)
+    ans1 = _vectorized_rhs(state1 + 0.5 * k2, bhspin, metric_fn, metric_params)
     k3 = jnp.multiply(dt.reshape(val, 1), ans1)
-    ans1 = _vectorized_rhs(state1 + k3, bhspin)
+    ans1 = _vectorized_rhs(state1 + k3, bhspin, metric_fn, metric_params)
     k4 = jnp.multiply(dt.reshape(val, 1), ans1)
 
     return state1 + 1/6 * (k1 + 2*k2 + 2*k3 + k4)
 
 
-@jit
-def imetric(x, bhspin):
+@partial(jit, static_argnames=("metric_fn",))
+def imetric(x, bhspin, metric_fn=metric, metric_params=None):
     """
     Return the inverse of the metric (i.e., the contravariant metric)
     using linalg.inv, given
     - x: 4-vector position in cartesian KS coordinates
     - bhspin: black hole spin parameter
     """
-    return inv(metric(x, bhspin))
+    params = bhspin if metric_params is None else metric_params
+    return inv(metric_fn(x, params))
 
 
 def radius_EH(a_spin):
